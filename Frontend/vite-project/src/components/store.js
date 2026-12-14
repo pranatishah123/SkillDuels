@@ -12,22 +12,21 @@
 
 import { useSyncExternalStore } from 'react'
 import {
-  AVATAR_COLORS,
   BADGES,
   MATCH_QUESTIONS,
-  MIN_QUESTIONS_TO_PLAY,
   RESULT_BONUS,
   SEED_CATEGORIES,
-  SEED_PLAYERS,
   SEED_QUESTIONS,
   tierFor,
 } from './data'
-import { dayKey, hashPassword, shuffle, slug, uid, weekKey } from './utils'
+import { dayKey, hashPassword, shuffle, uid, weekKey } from './utils'
 
 const USER_PREFIX = 'skillduels.user.v1.' // one record per player
 const CONTENT_KEY = 'skillduels.content.v1' // categories + questions
 const SESSION_KEY = 'skillduels.session.v1'
+const SESSION_USER_KEY = 'skillduels.session-user.v1'
 const DRAFT_KEY = 'skillduels.draft.v1'
+const API_BASE = import.meta.env.VITE_API_URL || ''
 
 /* ---------- Seed ---------- */
 
@@ -48,12 +47,6 @@ function blankStats() {
     badges: [],
     history: [],
   }
-}
-
-function colorFor(name) {
-  let h = 0
-  for (const c of name) h = (h * 31 + c.charCodeAt(0)) >>> 0
-  return AVATAR_COLORS[h % AVATAR_COLORS.length]
 }
 
 function defaultAdmin() {
@@ -120,19 +113,39 @@ function persist(prev, next) {
 
 function readSession() {
   try {
-    return sessionStorage.getItem(SESSION_KEY)
+    return { token: sessionStorage.getItem(SESSION_KEY), userId: sessionStorage.getItem(SESSION_USER_KEY) }
   } catch {
-    return null
+    return { token: null, userId: null }
   }
 }
 
 let state = load()
-let sessionId = readSession()
-let snapshot = { data: state, sessionId }
+const savedSession = readSession()
+let sessionToken = savedSession.token
+let sessionUserId = savedSession.userId
+let authStatus = sessionToken ? 'loading' : 'anonymous'
+let authError = null
+let backendCategories = []
+let categoriesStatus = 'loading'
+let categoriesError = null
+let adminQuestions = []
+let adminQuestionsStatus = 'idle'
+let adminQuestionsError = null
+let snapshot = { data: { ...state, categories: backendCategories }, sessionId: sessionUserId, authStatus, authError, categoriesStatus, categoriesError, adminQuestions, adminQuestionsStatus, adminQuestionsError }
 const listeners = new Set()
 
 function emit() {
-  snapshot = { data: state, sessionId }
+  snapshot = {
+    data: { ...state, categories: backendCategories },
+    sessionId: sessionUserId,
+    authStatus,
+    authError,
+    categoriesStatus,
+    categoriesError,
+    adminQuestions,
+    adminQuestionsStatus,
+    adminQuestionsError,
+  }
   listeners.forEach((l) => l())
 }
 
@@ -143,15 +156,133 @@ function commit(next) {
   emit()
 }
 
-function setSession(id) {
-  sessionId = id
+function setSession(token, userId) {
+  sessionToken = token || null
+  sessionUserId = userId || null
   try {
-    if (id) sessionStorage.setItem(SESSION_KEY, id)
+    if (sessionToken) sessionStorage.setItem(SESSION_KEY, sessionToken)
     else sessionStorage.removeItem(SESSION_KEY)
+    if (sessionUserId) sessionStorage.setItem(SESSION_USER_KEY, sessionUserId)
+    else sessionStorage.removeItem(SESSION_USER_KEY)
   } catch {
     /* ignore */
   }
+  authStatus = sessionToken ? 'authenticated' : 'anonymous'
+  authError = null
   emit()
+}
+
+function clearSession() {
+  setSession(null, null)
+}
+
+function localUserFrom(serverUser, previous) {
+  return previous
+    ? { ...previous, id: serverUser.id, name: serverUser.name, email: serverUser.email, role: serverUser.role, avatarColor: serverUser.avatarColor || previous.avatarColor }
+    : { ...blankStats(), ...serverUser, weekly: serverUser.weekly || blankStats().weekly }
+}
+
+function cacheBackendUser(serverUser) {
+  if (!serverUser?.id) throw new Error('The server returned an invalid user profile.')
+  refresh()
+  const previous = state.users.find((u) => u.id === serverUser.id)
+  const user = localUserFrom(serverUser, previous)
+  const users = previous ? state.users.map((u) => (u.id === user.id ? user : u)) : [...state.users, user]
+  commit({ ...state, users })
+  return user
+}
+
+async function requestAuth(path, body) {
+  let response
+  try {
+    response = await fetch(`${API_BASE}/api/auth/${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+  } catch {
+    throw new Error('Cannot reach the SkillDuels server. Check that it is running and try again.')
+  }
+  let result = {}
+  try { result = await response.json() } catch { /* keep an empty response */ }
+  if (!response.ok || !result.ok) {
+    if (response.status === 401) clearSession()
+    const error = new Error(result.message || 'Request failed.')
+    error.status = response.status
+    error.errors = result.errors || (result.message ? { form: result.message } : { form: error.message })
+    throw error
+  }
+  return result
+}
+
+async function requestApi(path, { method = 'GET', body, signal } = {}) {
+  const headers = {}
+  if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  let response
+  try {
+    response = await fetch(`${API_BASE}/api/${path}`, {
+      method,
+      headers,
+      ...(signal ? { signal } : {}),
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    })
+  } catch {
+    throw new Error('Cannot reach the SkillDuels server. Check that it is running and try again.')
+  }
+  let result = {}
+  try { result = await response.json() } catch { /* keep an empty response */ }
+  if (!response.ok || !result.ok) {
+    if (response.status === 401) clearSession()
+    const error = new Error(result.message || 'Request failed.')
+    error.errors = result.errors || (result.message ? { form: result.message } : { form: error.message })
+    throw error
+  }
+  return result
+}
+
+export async function loadCategories() {
+  categoriesStatus = 'loading'
+  categoriesError = null
+  backendCategories = []
+  emit()
+  try {
+    const result = await requestApi('categories')
+    backendCategories = Array.isArray(result.categories) ? result.categories : []
+    categoriesStatus = 'ready'
+  } catch (error) {
+    backendCategories = []
+    categoriesStatus = 'error'
+    categoriesError = error.message || 'Could not load categories.'
+  }
+  emit()
+  return categoriesStatus === 'ready'
+}
+
+export async function loadAdminQuestions() {
+  adminQuestionsStatus = 'loading'
+  adminQuestionsError = null
+  adminQuestions = []
+  emit()
+  try {
+    const result = await requestApi('questions')
+    adminQuestions = Array.isArray(result.questions) ? result.questions : []
+    adminQuestionsStatus = 'ready'
+  } catch (error) {
+    adminQuestions = []
+    adminQuestionsStatus = 'error'
+    adminQuestionsError = error.message || 'Could not load questions.'
+  }
+  emit()
+  return adminQuestionsStatus === 'ready'
+}
+
+export async function createMatch({ categoryId, mode = 'live', opponent }, { signal } = {}) {
+  return requestApi('matches/create', {
+    method: 'POST',
+    body: { categoryId, mode, opponent },
+    signal,
+  })
 }
 
 if (typeof window !== 'undefined') {
@@ -184,6 +315,47 @@ export function useCurrentUser() {
   return data.users.find((u) => u.id === id) || null
 }
 
+export function useAuthState() {
+  const { authStatus: status, authError: error } = useStore()
+  return { status, error }
+}
+
+export async function restoreSession() {
+  if (!sessionToken) {
+    authStatus = 'anonymous'
+    emit()
+    return null
+  }
+  authStatus = 'loading'
+  authError = null
+  emit()
+  try {
+    const response = await fetch(`${API_BASE}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${sessionToken}` },
+    })
+    let result = {}
+    try { result = await response.json() } catch { /* keep an empty response */ }
+    if (!response.ok || !result.ok) {
+      if (response.status === 401) clearSession()
+      throw new Error(result.message || 'Could not restore your session.')
+    }
+    const user = cacheBackendUser(result.user)
+    sessionUserId = user.id
+    try { sessionStorage.setItem(SESSION_USER_KEY, user.id) } catch { /* ignore */ }
+    authStatus = 'authenticated'
+    authError = null
+    emit()
+    return user
+  } catch (error) {
+    if (sessionToken) {
+      authStatus = 'error'
+      authError = error.message || 'Cannot reach the SkillDuels server. Check that it is running and try again.'
+      emit()
+    }
+    return null
+  }
+}
+
 /* ---------- Selectors ---------- */
 
 export const weeklyXpOf = (u) => (u.weekly?.key === weekKey() ? u.weekly.xp : 0)
@@ -203,56 +375,45 @@ export const positionOf = (users, userId, kind = 'global') =>
 export const categoryById = (data, id) => data.categories.find((c) => c.id === id)
 
 export const playableCount = (data, categoryId) =>
-  data.questions.filter((x) => x.categoryId === categoryId && x.status === 'published').length
+  data.categories.find((c) => c.id === categoryId)?.playableCount ?? 0
 
-export const canPlay = (data, categoryId) => playableCount(data, categoryId) >= MIN_QUESTIONS_TO_PLAY
+export const canPlay = (data, categoryId) => {
+  const category = data.categories.find((c) => c.id === categoryId)
+  return category?.canPlay === true
+}
 
 /* ---------- Auth (FR-01) ---------- */
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
-
-export function register({ name, email, password }) {
-  refresh()
-  const errors = {}
-  const cleanName = name.trim()
-  const cleanEmail = email.trim().toLowerCase()
-  if (cleanName.length < 2) errors.name = 'Enter your name (at least 2 characters).'
-  if (!EMAIL_RE.test(cleanEmail)) errors.email = 'Enter a valid email address, like name@college.edu.'
-  else if (state.users.some((u) => u.email === cleanEmail)) errors.email = 'An account with this email already exists. Log in instead.'
-  if (password.length < 6 || !/[a-zA-Z]/.test(password) || !/\d/.test(password))
-    errors.password = 'Use at least 6 characters with a letter and a number.'
-  if (Object.keys(errors).length) return { ok: false, errors }
-
-  const user = {
-    ...blankStats(),
-    id: uid('u'),
-    name: cleanName,
-    email: cleanEmail,
-    passwordHash: hashPassword(password),
-    role: state.users.length === 0 ? 'admin' : 'player',
-    avatarColor: AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)],
+export async function register({ name, email, password }) {
+  try {
+    const result = await requestAuth('register', { name, email, password })
+    const user = cacheBackendUser(result.user)
+    setSession(result.token, user.id)
+    return { ok: true, user }
+  } catch (error) {
+    return { ok: false, errors: error.errors || { form: error.message || 'Could not create the account.' } }
   }
-  commit({ ...state, users: [...state.users, user] })
-  setSession(user.id)
-  return { ok: true, user }
 }
 
-export function login({ email, password }) {
-  refresh()
-  const errors = {}
-  const cleanEmail = email.trim().toLowerCase()
-  if (!cleanEmail) errors.email = 'Enter your email address.'
-  if (!password) errors.password = 'Enter your password.'
-  if (Object.keys(errors).length) return { ok: false, errors }
-
-  const user = state.users.find((u) => u.email === cleanEmail)
-  if (!user || user.passwordHash !== hashPassword(password))
-    return { ok: false, errors: { form: 'Email or password is incorrect. Check both and try again.' } }
-  setSession(user.id)
-  return { ok: true, user }
+export async function login({ email, password }) {
+  try {
+    const result = await requestAuth('login', { email, password })
+    const user = cacheBackendUser(result.user)
+    setSession(result.token, user.id)
+    return { ok: true, user }
+  } catch (error) {
+    return { ok: false, errors: error.errors || { form: error.message || 'Could not log in.' } }
+  }
 }
 
-export const logout = () => setSession(null)
+export async function logout() {
+  const token = sessionToken
+  clearSession()
+  if (!token) return
+  try {
+    await fetch(`${API_BASE}/api/auth/logout`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } })
+  } catch { /* this tab is already logged out */ }
+}
 
 /* ---------- Match setup ---------- */
 
@@ -404,140 +565,22 @@ export function recoverInterrupted(userId) {
 
 /* ---------- Admin actions (FR-09) ---------- */
 
-function requireAdmin() {
-  refresh()
-  const u = state.users.find((x) => x.id === sessionId)
-  if (!u || u.role !== 'admin') throw new Error('Admin access required.')
-  return u
-}
-
-function guard(fn) {
+async function adminRequest(path, method, body, refreshContent = 'questions') {
   try {
-    return fn()
-  } catch (e) {
-    return { ok: false, errors: { form: e.message } }
+    const result = await requestApi(path, { method, body })
+    if (refreshContent === 'categories' || refreshContent === 'both') await loadCategories()
+    if (refreshContent === 'questions' || refreshContent === 'both') await loadAdminQuestions()
+    return { ok: true, ...result }
+  } catch (error) {
+    return { ok: false, errors: error.errors || { form: error.message || 'The request could not be completed.' } }
   }
 }
 
-function validateCategory({ name, description }, ignoreId) {
-  const errors = {}
-  const clean = name.trim()
-  if (clean.length < 2 || clean.length > 30) errors.name = 'Enter a name between 2 and 30 characters.'
-  else if (state.categories.some((c) => c.id !== ignoreId && c.name.toLowerCase() === clean.toLowerCase()))
-    errors.name = 'A category with this name already exists.'
-  if (description.trim().length < 10) errors.description = 'Describe the category in at least 10 characters.'
-  return errors
-}
-
-export const addCategory = (input) =>
-  guard(() => {
-    requireAdmin()
-    const errors = validateCategory(input)
-    if (Object.keys(errors).length) return { ok: false, errors }
-    const category = {
-      id: `${slug(input.name)}-${uid('c').slice(-4)}`,
-      name: input.name.trim(),
-      description: input.description.trim(),
-      icon: input.icon,
-      color: input.color,
-    }
-    commit({ ...state, categories: [...state.categories, category] })
-    return { ok: true, category }
-  })
-
-export const updateCategory = (id, input) =>
-  guard(() => {
-    requireAdmin()
-    const errors = validateCategory(input, id)
-    if (Object.keys(errors).length) return { ok: false, errors }
-    commit({
-      ...state,
-      categories: state.categories.map((c) =>
-        c.id === id ? { ...c, name: input.name.trim(), description: input.description.trim(), icon: input.icon, color: input.color } : c,
-      ),
-    })
-    return { ok: true }
-  })
-
-export const deleteCategory = (id) =>
-  guard(() => {
-    requireAdmin()
-    commit({
-      ...state,
-      categories: state.categories.filter((c) => c.id !== id),
-      questions: state.questions.filter((x) => x.categoryId !== id),
-    })
-    return { ok: true }
-  })
-
-function validateQuestion({ categoryId, text, options, answer }) {
-  const errors = {}
-  if (!state.categories.some((c) => c.id === categoryId)) errors.categoryId = 'Choose a category.'
-  if (text.trim().length < 10) errors.text = 'Write the question in at least 10 characters.'
-  const trimmed = options.map((o) => o.trim())
-  trimmed.forEach((o, i) => {
-    if (!o) errors[`option${i}`] = 'Fill in this answer.'
-  })
-  if (!errors.option0 && !errors.option1 && !errors.option2 && !errors.option3 && new Set(trimmed.map((o) => o.toLowerCase())).size < 4)
-    errors.options = 'Each answer must be different.'
-  if (!(answer >= 0 && answer <= 3)) errors.answer = 'Mark the correct answer.'
-  return errors
-}
-
-export const addQuestion = (input) =>
-  guard(() => {
-    requireAdmin()
-    const errors = validateQuestion(input)
-    if (Object.keys(errors).length) return { ok: false, errors }
-    const question = {
-      id: uid('q'),
-      categoryId: input.categoryId,
-      text: input.text.trim(),
-      options: input.options.map((o) => o.trim()),
-      answer: input.answer,
-      difficulty: input.difficulty,
-      status: 'published',
-    }
-    commit({ ...state, questions: [question, ...state.questions] })
-    return { ok: true, question }
-  })
-
-export const updateQuestion = (id, input) =>
-  guard(() => {
-    requireAdmin()
-    const errors = validateQuestion(input)
-    if (Object.keys(errors).length) return { ok: false, errors }
-    commit({
-      ...state,
-      questions: state.questions.map((x) =>
-        x.id === id
-          ? { ...x, categoryId: input.categoryId, text: input.text.trim(), options: input.options.map((o) => o.trim()), answer: input.answer, difficulty: input.difficulty }
-          : x,
-      ),
-    })
-    return { ok: true }
-  })
-
-export const deleteQuestion = (id) =>
-  guard(() => {
-    requireAdmin()
-    commit({ ...state, questions: state.questions.filter((x) => x.id !== id) })
-    return { ok: true }
-  })
-
-// Moderation: hidden questions are never used in matches.
+export const addCategory = (input) => adminRequest('categories', 'POST', input, 'categories')
+export const updateCategory = (id, input) => adminRequest(`categories/${encodeURIComponent(id)}`, 'PUT', input, 'categories')
+export const deleteCategory = (id) => adminRequest(`categories/${encodeURIComponent(id)}`, 'DELETE', undefined, 'both')
+export const addQuestion = (input) => adminRequest('questions', 'POST', input, 'both')
+export const updateQuestion = (id, input) => adminRequest(`questions/${encodeURIComponent(id)}`, 'PUT', input, 'both')
+export const deleteQuestion = (id) => adminRequest(`questions/${encodeURIComponent(id)}`, 'DELETE', undefined, 'both')
 export const setQuestionStatus = (id, status) =>
-  guard(() => {
-    requireAdmin()
-    commit({ ...state, questions: state.questions.map((x) => (x.id === id ? { ...x, status } : x)) })
-    return { ok: true }
-  })
-
-export const resetDemoData = () =>
-  guard(() => {
-    requireAdmin()
-    const admin = state.users.find((u) => u.id === sessionId)
-    const seed = buildSeed()
-    commit({ ...seed, users: seed.users.map((u) => (u.id === admin.id ? admin : u)) })
-    return { ok: true }
-  })
+  adminRequest(`questions/${encodeURIComponent(id)}/status`, 'PATCH', { status }, 'both')

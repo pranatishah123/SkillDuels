@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import './components/styles.css'
-import { logout, recordMatch, recoverInterrupted, useCurrentUser } from './components/store'
+import { loadCategories, logout, recordMatch, recoverInterrupted, restoreSession, useAuthState, useCurrentUser, useStore } from './components/store'
 import { ToastProvider } from './components/Toast'
 import { useToast } from './components/toastContext'
 import AuthPage from './components/AuthPage'
@@ -51,10 +51,17 @@ function useRoute() {
 function Shell() {
   const toast = useToast()
   const user = useCurrentUser()
+  const { status: authStatus, error: authError } = useAuthState()
+  const { categoriesStatus, categoriesError } = useStore()
   const [route, navigate] = useRoute()
   const [match, setMatch] = useState(null) // config of the duel in progress
   const [outcome, setOutcome] = useState(null) // { summary, res } of the last duel
   const mainRef = useRef(null)
+
+  useEffect(() => {
+    restoreSession()
+    loadCategories()
+  }, [])
 
   // Save any duel that was interrupted (closed tab, lost connection) before this sign-in.
   const userId = user?.id
@@ -102,11 +109,18 @@ function Shell() {
     toast('You are logged out.', 'info')
   }
 
-  if (!user) {
-    if (route.path === '/login' || route.path === '/signup')
-      return <AuthPage key={route.path} initialMode={route.path === '/signup' ? 'register' : 'login'} navigate={navigate} />
-    return <Landing navigate={navigate} />
-  }
+  if (!user) return (
+    <>
+      {authError && <div className="form-alert" role="alert">{authError}</div>}
+      {categoriesStatus === 'loading' && <p className="panel-note" role="status">Loading categories…</p>}
+      {categoriesError && <div className="form-alert" role="alert">Categories could not be loaded: {categoriesError} <button type="button" className="text-link" onClick={loadCategories}>Try again</button></div>}
+      {authStatus === 'loading'
+        ? <main className="main" role="status">Restoring your session…</main>
+        : route.path === '/login' || route.path === '/signup'
+          ? <AuthPage key={route.path} initialMode={route.path === '/signup' ? 'register' : 'login'} navigate={navigate} />
+          : <Landing navigate={navigate} />}
+    </>
+  )
 
   let path = route.path
   if (!TITLES[path] || path === '/login' || path === '/signup') path = '/'
@@ -124,6 +138,8 @@ function Shell() {
         Skip to content
       </a>
       {!inMatch && <Navbar user={user} path={path} onLogout={handleLogout} />}
+      {categoriesStatus === 'loading' && <p className="panel-note" role="status">Loading categories…</p>}
+      {categoriesError && <div className="form-alert" role="alert">Categories could not be loaded: {categoriesError} <button type="button" className="text-link" onClick={loadCategories}>Try again</button></div>}
       <main id="main" ref={mainRef} tabIndex={-1} className={inMatch ? 'main main-match' : 'main'}>
         {path === '/' && <Dashboard user={user} navigate={navigate} />}
         {path === '/play' && <Lobby user={user} query={route.query} onStart={startMatch} />}

@@ -6,7 +6,7 @@ import { Icon } from './Icons'
 import Matchmaking from './Matchmaking'
 
 export default function Lobby({ user, query, onStart }) {
-  const { data } = useStore()
+  const { data, categoriesStatus } = useStore()
   const [selected, setSelected] = useState(() => {
     const wanted = data.categories.find((c) => c.id === query.cat)
     return wanted && canPlay(data, wanted.id) ? wanted : null
@@ -46,7 +46,7 @@ export default function Lobby({ user, query, onStart }) {
         })}
       </div>
 
-      {data.categories.length === 0 && (
+      {categoriesStatus === 'ready' && data.categories.length === 0 && (
         <p className="panel-note">No categories exist yet. An administrator can add some from the Admin panel.</p>
       )}
 
