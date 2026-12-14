@@ -11,6 +11,7 @@ export default function AuthPage({ initialMode = 'login', navigate }) {
   const [form, setForm] = useState({ name: '', email: '', password: '' })
   const [errors, setErrors] = useState({})
   const [showPw, setShowPw] = useState(false)
+  const [submitting, setSubmitting] = useState(false)
 
   const set = (key) => (e) => setForm((f) => ({ ...f, [key]: e.target.value }))
   const switchMode = (m) => {
@@ -18,11 +19,20 @@ export default function AuthPage({ initialMode = 'login', navigate }) {
     setErrors({})
   }
 
-  const submit = (e) => {
+  const submit = async (e) => {
     e.preventDefault()
-    const res = mode === 'login' ? login(form) : register(form)
+    setSubmitting(true)
+    setErrors({})
+    let res
+    try {
+      res = await (mode === 'login' ? login(form) : register(form))
+    } catch (error) {
+      res = { ok: false, errors: { form: error.message || 'The request could not be completed.' } }
+    } finally {
+      setSubmitting(false)
+    }
     if (!res.ok) {
-      setErrors(res.errors)
+      setErrors(res.errors || { form: res.message || 'The request could not be completed.' })
       return
     }
     toast(mode === 'login' ? `Welcome back, ${res.user.name.split(' ')[0]}.` : 'Account created. Your first duel is one click away.', 'success')
@@ -90,8 +100,8 @@ export default function AuthPage({ initialMode = 'login', navigate }) {
               )}
             </Field>
 
-            <button type="submit" className="btn btn-primary btn-block">
-              {mode === 'login' ? 'Log in' : 'Create account'}
+            <button type="submit" className="btn btn-primary btn-block" disabled={submitting}>
+              {submitting ? 'Connecting…' : mode === 'login' ? 'Log in' : 'Create account'}
             </button>
           </form>
         </div>
