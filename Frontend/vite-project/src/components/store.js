@@ -215,7 +215,7 @@ async function requestAuth(path, body) {
   return result
 }
 
-async function requestApi(path, { method = 'GET', body } = {}) {
+async function requestApi(path, { method = 'GET', body, signal } = {}) {
   const headers = {}
   if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`
   if (body !== undefined) headers['Content-Type'] = 'application/json'
@@ -224,6 +224,7 @@ async function requestApi(path, { method = 'GET', body } = {}) {
     response = await fetch(`${API_BASE}/api/${path}`, {
       method,
       headers,
+      ...(signal ? { signal } : {}),
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     })
   } catch {
@@ -274,6 +275,14 @@ export async function loadAdminQuestions() {
   }
   emit()
   return adminQuestionsStatus === 'ready'
+}
+
+export async function createMatch({ categoryId, mode = 'live', opponent }, { signal } = {}) {
+  return requestApi('matches/create', {
+    method: 'POST',
+    body: { categoryId, mode, opponent },
+    signal,
+  })
 }
 
 if (typeof window !== 'undefined') {

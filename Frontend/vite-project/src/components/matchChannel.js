@@ -46,42 +46,210 @@ const publicPlayer = (u) => ({ id: u.id, name: u.name, avatarColor: u.avatarColo
 // Broadcasts "I'm looking for a duel in this category" until another tab answers.
 // The tab with the lower id becomes host and sends the shared question set, so both
 // players always get identical questions (AC-01).
-export function searchForOpponent({ me, categoryId, makeQuestions, onFound }) {
+export function searchForOpponent({ me, categoryId, createMatch, onFound, onError, onPairingChange }) {
   if (!liveSupported()) return () => {}
   const lobby = new BroadcastChannel(LOBBY_CHANNEL)
-  let settled = false
+  const searchId = uid('s')
+  let active = true
+  let phase = 'searching'
+  let peer = null
+  let pairId = null
+  let pendingMatch = null
+  let controller = null
+  let lastPeerSeen = 0
+  const seenPeers = new Map()
+  let searchTimer = null
+  let offerTimer = null
+  let aliveTimer = null
+  let timeoutTimer = null
+  let monitorTimer = null
 
-  const announce = () => lobby.postMessage({ type: 'looking', tab: TAB_ID, categoryId, player: publicPlayer(me) })
-  const timer = setInterval(announce, 600)
-  announce()
+  const clearTimers = () => {
+    clearInterval(searchTimer)
+    clearInterval(offerTimer)
+    clearInterval(aliveTimer)
+    clearInterval(monitorTimer)
+    clearTimeout(timeoutTimer)
+    searchTimer = offerTimer = aliveTimer = timeoutTimer = monitorTimer = null
+  }
+  const close = (abort = true) => {
+    if (!active) return
+    active = false
+    clearTimers()
+    if (abort) controller?.abort()
+    lobby.close()
+    onPairingChange?.(null)
+  }
+  const post = (message) => {
+    if (active) lobby.postMessage({ ...message, from: TAB_ID, fromSearchId: searchId, sentAt: Date.now() })
+  }
+  const postToPeer = (type, extra = {}) => {
+    if (!peer) return
+    post({ type, to: peer.tab, toSearchId: peer.searchId, pairId, ...extra })
+  }
+  const fresh = (message) => message.sentAt && Date.now() - message.sentAt < 2500
+  const matchesPair = (message) =>
+    peer && message.to === TAB_ID && message.toSearchId === searchId &&
+    message.from === peer.tab && message.fromSearchId === peer.searchId && message.pairId === pairId
 
-  const finish = (info) => {
-    settled = true
-    clearInterval(timer)
-    onFound(info)
-    setTimeout(() => lobby.close(), 400)
+  const fail = (message, notifyPeer = false) => {
+    if (!active) return
+    if (notifyPeer) postToPeer('pair:failed', { message, categoryId })
+    close(true)
+    onError?.(message)
   }
 
-  lobby.onmessage = ({ data }) => {
-    if (settled || !data) return
-    if (data.type === 'looking' && data.categoryId === categoryId && data.player.id !== me.id) {
-      if (TAB_ID < data.tab) {
-        const matchId = uid('m')
-        const questions = makeQuestions()
-        lobby.postMessage({ type: 'paired', to: data.tab, matchId, questions, host: publicPlayer(me) })
-        finish({ matchId, questions, opponent: data.player })
+  const finish = (info) => {
+    if (!active) return
+    close(false)
+    onFound(info)
+  }
+
+  const sendLooking = () => {
+    post({ type: 'looking', tab: TAB_ID, searchId, categoryId, player: publicPlayer(me) })
+  }
+  const startLivenessMonitor = () => {
+    monitorTimer = setInterval(() => {
+      if (active && peer && lastPeerSeen && Date.now() - lastPeerSeen > 2500) {
+        if (phase === 'offering' || phase === 'creating' || phase === 'committing') fail('The other tab stopped responding. Try searching again.', true)
+        else if (phase === 'waiting' || phase === 'confirming') {
+          postToPeer('pair:cancel')
+          fail('The host tab stopped responding. Try searching again.')
+        }
       }
-    } else if (data.type === 'paired' && data.to === TAB_ID) {
-      finish({ matchId: data.matchId, questions: data.questions, opponent: data.host })
+    }, 500)
+  }
+  const sendOffer = () => postToPeer('pair:offer', { categoryId, host: publicPlayer(me) })
+
+  const beginHostPairing = (message) => {
+    peer = { tab: message.tab, searchId: message.searchId, player: message.player }
+    pairId = uid('pair')
+    phase = 'offering'
+    lastPeerSeen = Date.now()
+    clearInterval(searchTimer)
+    searchTimer = null
+    onPairingChange?.({ stage: 'accepting', opponent: peer.player })
+    sendOffer()
+    offerTimer = setInterval(sendOffer, 500)
+    timeoutTimer = setTimeout(() => fail('The other tab did not accept the pairing within 10 seconds. Try again.', true), 10000)
+    startLivenessMonitor()
+  }
+
+  const beginCreate = () => {
+    if (!active || phase !== 'offering') return
+    phase = 'creating'
+    clearInterval(offerTimer)
+    clearTimeout(timeoutTimer)
+    offerTimer = null
+    onPairingChange?.({ stage: 'creating', opponent: peer.player })
+    controller = new AbortController()
+    lastPeerSeen = Date.now()
+    aliveTimer = setInterval(() => postToPeer('pair:alive'), 500)
+    timeoutTimer = setTimeout(() => {
+      controller?.abort()
+      fail('The server took longer than 10 seconds to create the match. Try again.', true)
+    }, 10000)
+
+    createMatch({ categoryId, mode: 'live', opponent: peer.player }, { signal: controller.signal })
+      .then((result) => {
+        if (!active || phase !== 'creating') return
+        if (!result?.matchId || !Array.isArray(result.questions) || result.questions.length < 3) {
+          fail('The category has fewer than 3 published questions, so a match cannot start.', true)
+          return
+        }
+        phase = 'committing'
+        pendingMatch = { matchId: result.matchId, questions: result.questions }
+        onPairingChange?.({ stage: 'confirming', side: 'host', opponent: peer.player })
+        clearTimeout(timeoutTimer)
+        timeoutTimer = setTimeout(() => fail('The other tab did not confirm the match in time. Try again.', true), 5000)
+        postToPeer('pair:ready', { matchId: result.matchId, questions: result.questions, host: publicPlayer(me) })
+      })
+      .catch((error) => {
+        if (active && phase === 'creating') fail(error.message || 'Could not create the match. Try again.', true)
+      })
+  }
+
+  const beginPeerWait = (message) => {
+    peer = { tab: message.from, searchId: message.fromSearchId, player: message.host }
+    pairId = message.pairId
+    phase = 'waiting'
+    lastPeerSeen = Date.now()
+    clearInterval(searchTimer)
+    searchTimer = null
+    onPairingChange?.({ stage: 'creating', opponent: peer.player })
+    postToPeer('pair:accept')
+    aliveTimer = setInterval(() => postToPeer('pair:alive'), 500)
+    timeoutTimer = setTimeout(() => {
+      postToPeer('pair:cancel')
+      fail('The match was not ready within 10 seconds. Try again.')
+    }, 12000)
+    startLivenessMonitor()
+  }
+
+  sendLooking()
+  searchTimer = setInterval(sendLooking, 600)
+
+  lobby.onmessage = ({ data }) => {
+    if (!active || !data || !fresh(data)) return
+
+    if (data.type === 'looking' && data.categoryId === categoryId && data.player?.id !== me.id) {
+      if (data.searchId) seenPeers.set(data.tab, data.searchId)
+      if (phase === 'searching' && TAB_ID < data.tab && data.searchId) beginHostPairing(data)
+      else if (peer?.tab === data.tab && peer.searchId === data.searchId) lastPeerSeen = Date.now()
+      return
+    }
+
+    if (data.type === 'pair:failed' && phase === 'searching' && data.to === TAB_ID && data.toSearchId === searchId &&
+      data.categoryId === categoryId && data.from < TAB_ID && seenPeers.get(data.from) === data.fromSearchId) {
+      fail(data.message || 'The other tab could not create the match. Try again.')
+      return
+    }
+
+    if (data.type === 'pair:offer' && data.to === TAB_ID && data.toSearchId === searchId && data.categoryId === categoryId && data.from < TAB_ID) {
+      if (phase === 'searching') beginPeerWait(data)
+      else if (phase === 'waiting' && matchesPair(data)) postToPeer('pair:accept')
+      return
+    }
+
+    if (!matchesPair(data)) return
+    if (data.type === 'pair:alive') {
+      lastPeerSeen = Date.now()
+    } else if (data.type === 'pair:accept' && phase === 'offering') {
+      lastPeerSeen = Date.now()
+      beginCreate()
+    } else if (data.type === 'pair:ready' && phase === 'waiting') {
+      if (!data.matchId || !Array.isArray(data.questions) || data.questions.length < 3) {
+        postToPeer('pair:cancel')
+        fail('The host sent an invalid match. Try again.')
+      } else {
+        phase = 'confirming'
+        const match = { matchId: data.matchId, questions: data.questions, opponent: data.host }
+        onPairingChange?.({ stage: 'confirming', side: 'peer', opponent: peer.player })
+        clearTimeout(timeoutTimer)
+        timeoutTimer = setTimeout(() => {
+          postToPeer('pair:cancel')
+          fail('The host did not confirm the match in time. Try again.')
+        }, 5000)
+        postToPeer('pair:ack')
+        peer.pendingMatch = match
+      }
+    } else if (data.type === 'pair:ack' && phase === 'committing') {
+      clearTimeout(timeoutTimer)
+      postToPeer('pair:commit')
+      finish({ matchId: pendingMatch.matchId, questions: pendingMatch.questions, opponent: peer.player })
+    } else if (data.type === 'pair:commit' && phase === 'confirming' && peer.pendingMatch) {
+      finish(peer.pendingMatch)
+    } else if (data.type === 'pair:failed') {
+      fail(data.message || 'The host could not create the match. Try again.')
+    } else if (data.type === 'pair:cancel') {
+      fail('The other tab cancelled the pairing. Try again.')
     }
   }
 
-  // Cancelling after a pairing was made is a no-op: finish() closes the channel itself.
   return () => {
-    if (settled) return
-    settled = true
-    clearInterval(timer)
-    lobby.close()
+    if (!active) return
+    if (peer && ['offering', 'creating', 'waiting', 'committing', 'confirming'].includes(phase)) postToPeer('pair:cancel')
+    close(true)
   }
 }
 
