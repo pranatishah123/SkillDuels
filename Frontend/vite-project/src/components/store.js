@@ -14,13 +14,12 @@ import { useSyncExternalStore } from 'react'
 import {
   BADGES,
   MATCH_QUESTIONS,
-  MIN_QUESTIONS_TO_PLAY,
   RESULT_BONUS,
   SEED_CATEGORIES,
   SEED_QUESTIONS,
   tierFor,
 } from './data'
-import { dayKey, hashPassword, shuffle, slug, uid, weekKey } from './utils'
+import { dayKey, hashPassword, shuffle, uid, weekKey } from './utils'
 
 const USER_PREFIX = 'skillduels.user.v1.' // one record per player
 const CONTENT_KEY = 'skillduels.content.v1' // categories + questions
@@ -126,11 +125,27 @@ let sessionToken = savedSession.token
 let sessionUserId = savedSession.userId
 let authStatus = sessionToken ? 'loading' : 'anonymous'
 let authError = null
-let snapshot = { data: state, sessionId: sessionUserId, authStatus, authError }
+let backendCategories = []
+let categoriesStatus = 'loading'
+let categoriesError = null
+let adminQuestions = []
+let adminQuestionsStatus = 'idle'
+let adminQuestionsError = null
+let snapshot = { data: { ...state, categories: backendCategories }, sessionId: sessionUserId, authStatus, authError, categoriesStatus, categoriesError, adminQuestions, adminQuestionsStatus, adminQuestionsError }
 const listeners = new Set()
 
 function emit() {
-  snapshot = { data: state, sessionId: sessionUserId, authStatus, authError }
+  snapshot = {
+    data: { ...state, categories: backendCategories },
+    sessionId: sessionUserId,
+    authStatus,
+    authError,
+    categoriesStatus,
+    categoriesError,
+    adminQuestions,
+    adminQuestionsStatus,
+    adminQuestionsError,
+  }
   listeners.forEach((l) => l())
 }
 
@@ -198,6 +213,67 @@ async function requestAuth(path, body) {
     throw error
   }
   return result
+}
+
+async function requestApi(path, { method = 'GET', body } = {}) {
+  const headers = {}
+  if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  let response
+  try {
+    response = await fetch(`${API_BASE}/api/${path}`, {
+      method,
+      headers,
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    })
+  } catch {
+    throw new Error('Cannot reach the SkillDuels server. Check that it is running and try again.')
+  }
+  let result = {}
+  try { result = await response.json() } catch { /* keep an empty response */ }
+  if (!response.ok || !result.ok) {
+    if (response.status === 401) clearSession()
+    const error = new Error(result.message || 'Request failed.')
+    error.errors = result.errors || (result.message ? { form: result.message } : { form: error.message })
+    throw error
+  }
+  return result
+}
+
+export async function loadCategories() {
+  categoriesStatus = 'loading'
+  categoriesError = null
+  backendCategories = []
+  emit()
+  try {
+    const result = await requestApi('categories')
+    backendCategories = Array.isArray(result.categories) ? result.categories : []
+    categoriesStatus = 'ready'
+  } catch (error) {
+    backendCategories = []
+    categoriesStatus = 'error'
+    categoriesError = error.message || 'Could not load categories.'
+  }
+  emit()
+  return categoriesStatus === 'ready'
+}
+
+export async function loadAdminQuestions() {
+  adminQuestionsStatus = 'loading'
+  adminQuestionsError = null
+  adminQuestions = []
+  emit()
+  try {
+    const result = await requestApi('questions')
+    adminQuestions = Array.isArray(result.questions) ? result.questions : []
+    adminQuestionsStatus = 'ready'
+  } catch (error) {
+    adminQuestions = []
+    adminQuestionsStatus = 'error'
+    adminQuestionsError = error.message || 'Could not load questions.'
+  }
+  emit()
+  return adminQuestionsStatus === 'ready'
 }
 
 if (typeof window !== 'undefined') {
@@ -290,9 +366,12 @@ export const positionOf = (users, userId, kind = 'global') =>
 export const categoryById = (data, id) => data.categories.find((c) => c.id === id)
 
 export const playableCount = (data, categoryId) =>
-  data.questions.filter((x) => x.categoryId === categoryId && x.status === 'published').length
+  data.categories.find((c) => c.id === categoryId)?.playableCount ?? 0
 
-export const canPlay = (data, categoryId) => playableCount(data, categoryId) >= MIN_QUESTIONS_TO_PLAY
+export const canPlay = (data, categoryId) => {
+  const category = data.categories.find((c) => c.id === categoryId)
+  return category?.canPlay === true
+}
 
 /* ---------- Auth (FR-01) ---------- */
 
@@ -477,140 +556,22 @@ export function recoverInterrupted(userId) {
 
 /* ---------- Admin actions (FR-09) ---------- */
 
-function requireAdmin() {
-  refresh()
-  const u = state.users.find((x) => x.id === sessionUserId)
-  if (!u || u.role !== 'admin') throw new Error('Admin access required.')
-  return u
-}
-
-function guard(fn) {
+async function adminRequest(path, method, body, refreshContent = 'questions') {
   try {
-    return fn()
-  } catch (e) {
-    return { ok: false, errors: { form: e.message } }
+    const result = await requestApi(path, { method, body })
+    if (refreshContent === 'categories' || refreshContent === 'both') await loadCategories()
+    if (refreshContent === 'questions' || refreshContent === 'both') await loadAdminQuestions()
+    return { ok: true, ...result }
+  } catch (error) {
+    return { ok: false, errors: error.errors || { form: error.message || 'The request could not be completed.' } }
   }
 }
 
-function validateCategory({ name, description }, ignoreId) {
-  const errors = {}
-  const clean = name.trim()
-  if (clean.length < 2 || clean.length > 30) errors.name = 'Enter a name between 2 and 30 characters.'
-  else if (state.categories.some((c) => c.id !== ignoreId && c.name.toLowerCase() === clean.toLowerCase()))
-    errors.name = 'A category with this name already exists.'
-  if (description.trim().length < 10) errors.description = 'Describe the category in at least 10 characters.'
-  return errors
-}
-
-export const addCategory = (input) =>
-  guard(() => {
-    requireAdmin()
-    const errors = validateCategory(input)
-    if (Object.keys(errors).length) return { ok: false, errors }
-    const category = {
-      id: `${slug(input.name)}-${uid('c').slice(-4)}`,
-      name: input.name.trim(),
-      description: input.description.trim(),
-      icon: input.icon,
-      color: input.color,
-    }
-    commit({ ...state, categories: [...state.categories, category] })
-    return { ok: true, category }
-  })
-
-export const updateCategory = (id, input) =>
-  guard(() => {
-    requireAdmin()
-    const errors = validateCategory(input, id)
-    if (Object.keys(errors).length) return { ok: false, errors }
-    commit({
-      ...state,
-      categories: state.categories.map((c) =>
-        c.id === id ? { ...c, name: input.name.trim(), description: input.description.trim(), icon: input.icon, color: input.color } : c,
-      ),
-    })
-    return { ok: true }
-  })
-
-export const deleteCategory = (id) =>
-  guard(() => {
-    requireAdmin()
-    commit({
-      ...state,
-      categories: state.categories.filter((c) => c.id !== id),
-      questions: state.questions.filter((x) => x.categoryId !== id),
-    })
-    return { ok: true }
-  })
-
-function validateQuestion({ categoryId, text, options, answer }) {
-  const errors = {}
-  if (!state.categories.some((c) => c.id === categoryId)) errors.categoryId = 'Choose a category.'
-  if (text.trim().length < 10) errors.text = 'Write the question in at least 10 characters.'
-  const trimmed = options.map((o) => o.trim())
-  trimmed.forEach((o, i) => {
-    if (!o) errors[`option${i}`] = 'Fill in this answer.'
-  })
-  if (!errors.option0 && !errors.option1 && !errors.option2 && !errors.option3 && new Set(trimmed.map((o) => o.toLowerCase())).size < 4)
-    errors.options = 'Each answer must be different.'
-  if (!(answer >= 0 && answer <= 3)) errors.answer = 'Mark the correct answer.'
-  return errors
-}
-
-export const addQuestion = (input) =>
-  guard(() => {
-    requireAdmin()
-    const errors = validateQuestion(input)
-    if (Object.keys(errors).length) return { ok: false, errors }
-    const question = {
-      id: uid('q'),
-      categoryId: input.categoryId,
-      text: input.text.trim(),
-      options: input.options.map((o) => o.trim()),
-      answer: input.answer,
-      difficulty: input.difficulty,
-      status: 'published',
-    }
-    commit({ ...state, questions: [question, ...state.questions] })
-    return { ok: true, question }
-  })
-
-export const updateQuestion = (id, input) =>
-  guard(() => {
-    requireAdmin()
-    const errors = validateQuestion(input)
-    if (Object.keys(errors).length) return { ok: false, errors }
-    commit({
-      ...state,
-      questions: state.questions.map((x) =>
-        x.id === id
-          ? { ...x, categoryId: input.categoryId, text: input.text.trim(), options: input.options.map((o) => o.trim()), answer: input.answer, difficulty: input.difficulty }
-          : x,
-      ),
-    })
-    return { ok: true }
-  })
-
-export const deleteQuestion = (id) =>
-  guard(() => {
-    requireAdmin()
-    commit({ ...state, questions: state.questions.filter((x) => x.id !== id) })
-    return { ok: true }
-  })
-
-// Moderation: hidden questions are never used in matches.
+export const addCategory = (input) => adminRequest('categories', 'POST', input, 'categories')
+export const updateCategory = (id, input) => adminRequest(`categories/${encodeURIComponent(id)}`, 'PUT', input, 'categories')
+export const deleteCategory = (id) => adminRequest(`categories/${encodeURIComponent(id)}`, 'DELETE', undefined, 'both')
+export const addQuestion = (input) => adminRequest('questions', 'POST', input, 'both')
+export const updateQuestion = (id, input) => adminRequest(`questions/${encodeURIComponent(id)}`, 'PUT', input, 'both')
+export const deleteQuestion = (id) => adminRequest(`questions/${encodeURIComponent(id)}`, 'DELETE', undefined, 'both')
 export const setQuestionStatus = (id, status) =>
-  guard(() => {
-    requireAdmin()
-    commit({ ...state, questions: state.questions.map((x) => (x.id === id ? { ...x, status } : x)) })
-    return { ok: true }
-  })
-
-export const resetDemoData = () =>
-  guard(() => {
-    requireAdmin()
-    const admin = state.users.find((u) => u.id === sessionUserId)
-    const seed = buildSeed()
-    commit({ ...seed, users: seed.users.map((u) => (u.id === admin.id ? admin : u)) })
-    return { ok: true }
-  })
+  adminRequest(`questions/${encodeURIComponent(id)}/status`, 'PATCH', { status }, 'both')

@@ -1,11 +1,12 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { CATEGORY_COLORS, CATEGORY_ICONS, MIN_QUESTIONS_TO_PLAY } from './data'
 import {
   addCategory,
   addQuestion,
   deleteCategory,
   deleteQuestion,
-  resetDemoData,
+  loadCategories,
+  loadAdminQuestions,
   setQuestionStatus,
   updateCategory,
   updateQuestion,
@@ -31,10 +32,10 @@ function CategoryForm({ category, onClose }) {
   const [errors, setErrors] = useState({})
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }))
 
-  const save = (e) => {
+  const save = async (e) => {
     e.preventDefault()
-    const res = category ? updateCategory(category.id, form) : addCategory(form)
-    if (!res.ok) return setErrors(res.errors)
+    const res = await (category ? updateCategory(category.id, form) : addCategory(form))
+    if (!res.ok) return setErrors(res.errors || { form: 'Could not save this category.' })
     toast(category ? `Saved changes to ${form.name.trim()}.` : `Added the ${form.name.trim()} category.`, 'success')
     onClose()
   }
@@ -105,10 +106,10 @@ function QuestionForm({ question, categories, defaultCategory, onClose }) {
   const setOption = (i) => (e) =>
     setForm((f) => ({ ...f, options: f.options.map((o, idx) => (idx === i ? e.target.value : o)) }))
 
-  const save = (e) => {
+  const save = async (e) => {
     e.preventDefault()
-    const res = question ? updateQuestion(question.id, form) : addQuestion(form)
-    if (!res.ok) return setErrors(res.errors)
+    const res = await (question ? updateQuestion(question.id, form) : addQuestion(form))
+    if (!res.ok) return setErrors(res.errors || { form: 'Could not save this question.' })
     toast(question ? 'Question updated.' : 'Question added. It can appear in the next match.', 'success')
     onClose()
   }
@@ -175,7 +176,7 @@ function QuestionForm({ question, categories, defaultCategory, onClose }) {
 /* ---------- Page ---------- */
 
 export default function AdminPanel() {
-  const { data } = useStore()
+  const { data, categoriesStatus, adminQuestions: questions, adminQuestionsStatus, adminQuestionsError } = useStore()
   const toast = useToast()
   const [tab, setTab] = useState('questions')
   const [filterCat, setFilterCat] = useState('all')
@@ -185,55 +186,48 @@ export default function AdminPanel() {
   const [qForm, setQForm] = useState(null) // null | 'new' | question
   const [confirm, setConfirm] = useState(null)
 
+  useEffect(() => { loadAdminQuestions() }, [])
+
   const catName = (id) => data.categories.find((c) => c.id === id)?.name || 'Unknown'
-  const published = data.questions.filter((q) => q.status === 'published').length
+  const published = questions.filter((q) => q.status === 'published').length
 
   const visible = useMemo(
     () =>
-      data.questions.filter(
+      questions.filter(
         (q) =>
           (filterCat === 'all' || q.categoryId === filterCat) &&
           (filterStatus === 'all' || q.status === filterStatus) &&
           q.text.toLowerCase().includes(search.trim().toLowerCase()),
       ),
-    [data.questions, filterCat, filterStatus, search],
+    [questions, filterCat, filterStatus, search],
   )
 
-  const toggleStatus = (q) => {
+  const toggleStatus = async (q) => {
     const next = q.status === 'published' ? 'hidden' : 'published'
-    const res = setQuestionStatus(q.id, next)
-    toast(res.ok ? (next === 'hidden' ? 'Question hidden from matches.' : 'Question published.') : res.errors.form, res.ok ? 'success' : 'error')
+    const res = await setQuestionStatus(q.id, next)
+    toast(res.ok ? (next === 'hidden' ? 'Question hidden from matches.' : 'Question published.') : (res.errors?.form || 'Could not update question status.'), res.ok ? 'success' : 'error')
   }
 
-  const runConfirm = () => {
+  const runConfirm = async () => {
     const c = confirm
     setConfirm(null)
-    const res = c.run()
-    toast(res.ok ? c.done : res.errors.form, res.ok ? 'success' : 'error')
+    const res = await c.run()
+    toast(res.ok ? c.done : (res.errors?.form || 'The request could not be completed.'), res.ok ? 'success' : 'error')
   }
 
   return (
     <div className="stack">
       <PageHeader
         title="Admin panel"
-        action={
-          <button
-            type="button"
-            className="btn btn-ghost btn-small"
-            onClick={() => setConfirm({ title: 'Reset demo data?', message: 'This restores the sample categories, questions and players. Accounts you created will be removed.', label: 'Reset data', run: resetDemoData, done: 'Demo data restored.' })}
-          >
-            <Icon name="refresh" size={16} /> Reset demo data
-          </button>
-        }
       >
         Add categories, write questions and moderate what players see.
       </PageHeader>
 
       <section className="stats stats-4" aria-label="Content summary">
         <div className="stat"><strong>{data.categories.length}</strong><span>Categories</span></div>
-        <div className="stat"><strong>{data.questions.length}</strong><span>Questions</span></div>
+        <div className="stat"><strong>{questions.length}</strong><span>Questions</span></div>
         <div className="stat"><strong>{published}</strong><span>Published</span></div>
-        <div className="stat"><strong>{data.questions.length - published}</strong><span>Hidden</span></div>
+        <div className="stat"><strong>{questions.length - published}</strong><span>Hidden</span></div>
       </section>
 
       <div className="tabs tabs-inline" role="tablist" aria-label="Admin sections">
@@ -254,15 +248,19 @@ export default function AdminPanel() {
                 <Icon name="plus" size={16} /> Add category
               </button>
             </div>
-            {data.categories.length === 0 ? (
+            {categoriesStatus === 'loading' ? (
+              <p className="panel-note" role="status">Loading categories…</p>
+            ) : categoriesStatus === 'error' ? (
+              <p className="form-alert" role="alert">Categories could not be loaded. <button type="button" className="text-link" onClick={loadCategories}>Try again</button></p>
+            ) : data.categories.length === 0 ? (
               <EmptyState icon="book" title="No categories yet" action={<button type="button" className="btn btn-primary btn-small" onClick={() => setCatForm('new')}>Add your first category</button>}>
                 Players need a category before they can start a match.
               </EmptyState>
             ) : (
               <ul className="admin-cats">
                 {data.categories.map((c) => {
-                  const n = data.questions.filter((q) => q.categoryId === c.id).length
-                  const live = data.questions.filter((q) => q.categoryId === c.id && q.status === 'published').length
+                  const n = questions.filter((q) => q.categoryId === c.id).length
+                  const live = c.playableCount || 0
                   return (
                     <li key={c.id} className="admin-cat">
                       <span className="cat-chip-icon" style={{ '--cat': c.color }}><Icon name={c.icon} size={22} /></span>
@@ -325,7 +323,11 @@ export default function AdminPanel() {
               </label>
             </div>
 
-            {visible.length === 0 ? (
+            {adminQuestionsError ? (
+              <p className="form-alert" role="alert">Questions could not be loaded: {adminQuestionsError} <button type="button" className="text-link" onClick={loadAdminQuestions}>Try again</button></p>
+            ) : adminQuestionsStatus === 'loading' || adminQuestionsStatus === 'idle' ? (
+              <p className="panel-note" role="status">Loading questions…</p>
+            ) : visible.length === 0 ? (
               <EmptyState icon="search" title="No questions match">Change the filters, or add a new question.</EmptyState>
             ) : (
               <ul className="q-list">
