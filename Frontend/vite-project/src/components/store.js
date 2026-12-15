@@ -26,6 +26,7 @@ const CONTENT_KEY = 'skillduels.content.v1' // categories + questions
 const SESSION_KEY = 'skillduels.session.v1'
 const SESSION_USER_KEY = 'skillduels.session-user.v1'
 const DRAFT_KEY = 'skillduels.draft.v1'
+const PENDING_MATCH_KEY = 'skillduels.pending-match.v1.'
 const API_BASE = import.meta.env.VITE_API_URL || ''
 
 /* ---------- Seed ---------- */
@@ -207,7 +208,7 @@ async function requestAuth(path, body) {
   try { result = await response.json() } catch { /* keep an empty response */ }
   if (!response.ok || !result.ok) {
     if (response.status === 401) clearSession()
-    const error = new Error(result.message || 'Request failed.')
+    const error = new Error(result.message || apiFailureMessage(response.status))
     error.status = response.status
     error.errors = result.errors || (result.message ? { form: result.message } : { form: error.message })
     throw error
@@ -234,11 +235,19 @@ async function requestApi(path, { method = 'GET', body, signal } = {}) {
   try { result = await response.json() } catch { /* keep an empty response */ }
   if (!response.ok || !result.ok) {
     if (response.status === 401) clearSession()
-    const error = new Error(result.message || 'Request failed.')
+    const error = new Error(result.message || apiFailureMessage(response.status))
     error.errors = result.errors || (result.message ? { form: result.message } : { form: error.message })
     throw error
   }
   return result
+}
+
+function apiFailureMessage(status) {
+  if (status === 401) return 'Your session expired or credentials were not accepted. Sign in again and retry.'
+  if (status === 403) return 'Your account is not allowed to complete this request.'
+  if (status === 404) return 'The requested match or resource could not be found on the server.'
+  if (status >= 500) return 'The server could not complete this request right now. Try again shortly.'
+  return `The server could not complete this request (HTTP ${status}). Check the details and try again.`
 }
 
 export async function loadCategories() {
@@ -283,6 +292,119 @@ export async function createMatch({ categoryId, mode = 'live', opponent }, { sig
     body: { categoryId, mode, opponent },
     signal,
   })
+}
+
+// Send only raw answer choices and timings. The server derives correctness, points,
+// the match outcome, and XP from its stored question set.
+export async function submitMatchResult(result) {
+  if (!sessionUserId) {
+    const error = new Error('Your session is unavailable. Sign in again to save this duel result.')
+    error.pendingSaved = false
+    throw error
+  }
+  const body = matchResultBody(result)
+  const key = `${PENDING_MATCH_KEY}${sessionUserId}`
+  try {
+    const pending = JSON.parse(localStorage.getItem(key) || '{}')
+    pending[result.matchId] = body
+    localStorage.setItem(key, JSON.stringify(pending))
+  } catch {
+    const error = new Error('This browser could not store the pending result. Check available storage, then use Retry.')
+    error.pendingSaved = false
+    throw error
+  }
+  return sendPendingMatchResult(key, result.matchId, body)
+}
+
+function matchResultBody(result) {
+  const answers = (result.answers || []).map(({ questionId, choice, time }) => ({ questionId, choice, time }))
+  const opponentAnswers = (result.opponentAnswers || []).map(({ questionId, choice, time }) => ({ questionId, choice, time }))
+  return {
+    matchId: result.matchId,
+    answers,
+    ...(result.mode === 'bot' ? { opponentAnswers } : {}),
+    forfeited: !!result.forfeited,
+  }
+}
+
+async function sendPendingMatchResult(key, matchId, body) {
+  let response
+  try { response = await requestApi('matches/record', { method: 'POST', body }) }
+  catch (error) {
+    error.pendingSaved = true
+    throw error
+  }
+  try {
+    const pending = JSON.parse(localStorage.getItem(key) || '{}')
+    if (pending[matchId]?.matchId === body.matchId) delete pending[matchId]
+    if (Object.keys(pending).length) localStorage.setItem(key, JSON.stringify(pending))
+    else localStorage.removeItem(key)
+  } catch {
+    const error = new Error('The server confirmed the result, but this browser could not clear its saved copy. Retry safely; duplicate submissions will not award XP twice.')
+    error.pendingSaved = true
+    throw error
+  }
+  return response
+}
+
+export async function retryPendingMatchResult(matchId, fallbackResult) {
+  if (!sessionUserId) {
+    const error = new Error('Your session is unavailable. Sign in again, then retry saving this result.')
+    error.pendingSaved = false
+    throw error
+  }
+  const key = `${PENDING_MATCH_KEY}${sessionUserId}`
+  let pending
+  try {
+    pending = JSON.parse(localStorage.getItem(key) || '{}')
+    if (!pending || typeof pending !== 'object' || Array.isArray(pending)) throw new Error('Invalid saved result list')
+  }
+  catch {
+    const error = new Error('The saved result could not be read from this browser. Refresh the page and try again.')
+    error.pendingSaved = false
+    throw error
+  }
+  let body = pending[matchId]
+  if (!body && fallbackResult) {
+    body = matchResultBody(fallbackResult)
+    pending[matchId] = body
+    try { localStorage.setItem(key, JSON.stringify(pending)) }
+    catch {
+      const error = new Error('This browser could not store the pending result. Check available storage, then use Retry.')
+      error.pendingSaved = false
+      throw error
+    }
+  }
+  if (!body) {
+    const error = new Error('No pending result was found in this tab. Return to the duel result and try again.')
+    error.pendingSaved = false
+    throw error
+  }
+  return sendPendingMatchResult(key, matchId, body)
+}
+
+export async function retryPendingMatchResults() {
+  if (!sessionUserId) return false
+  const key = `${PENDING_MATCH_KEY}${sessionUserId}`
+  let pending = {}
+  try {
+    pending = JSON.parse(localStorage.getItem(key) || '{}')
+    if (!pending || typeof pending !== 'object' || Array.isArray(pending)) return
+  } catch { return false }
+  let failed = false
+  for (const body of Object.values(pending)) {
+    try {
+      await sendPendingMatchResult(key, body.matchId, body)
+      try {
+        const draft = JSON.parse(localStorage.getItem(draftKey(sessionUserId)) || 'null')
+        if (draft?.matchId === body.matchId) clearDraft(sessionUserId)
+      } catch { /* leave an unreadable draft for normal recovery */ }
+    } catch {
+      failed = true
+      /* retain the queued result for the next online attempt */
+    }
+  }
+  return failed
 }
 
 if (typeof window !== 'undefined') {
@@ -551,11 +673,15 @@ export function recoverInterrupted(userId) {
   try {
     const raw = localStorage.getItem(draftKey(userId))
     if (raw) draft = JSON.parse(raw)
-    localStorage.removeItem(draftKey(userId))
   } catch {
     return null
   }
   if (!draft) return null
+  try {
+    const pending = JSON.parse(localStorage.getItem(`${PENDING_MATCH_KEY}${userId}`) || '{}')
+    if (draft.matchId && pending[draft.matchId]) return null
+  } catch { /* continue with regular recovery */ }
+  try { localStorage.removeItem(draftKey(userId)) } catch { /* ignore */ }
   return recordMatch(userId, {
     ...draft,
     opponent: { name: draft.oppName },

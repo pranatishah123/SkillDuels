@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import './components/styles.css'
-import { loadCategories, logout, recordMatch, recoverInterrupted, restoreSession, useAuthState, useCurrentUser, useStore } from './components/store'
+import { clearDraft, loadCategories, logout, recordMatch, recoverInterrupted, restoreSession, retryPendingMatchResult, retryPendingMatchResults, submitMatchResult, useAuthState, useCurrentUser, useStore } from './components/store'
 import { ToastProvider } from './components/Toast'
 import { useToast } from './components/toastContext'
 import AuthPage from './components/AuthPage'
@@ -56,6 +56,7 @@ function Shell() {
   const [route, navigate] = useRoute()
   const [match, setMatch] = useState(null) // config of the duel in progress
   const [outcome, setOutcome] = useState(null) // { summary, res } of the last duel
+  const [resultSync, setResultSync] = useState(null)
   const mainRef = useRef(null)
 
   useEffect(() => {
@@ -67,8 +68,19 @@ function Shell() {
   const userId = user?.id
   useEffect(() => {
     if (!userId) return
+    let onlineRetry
+    let disposed = false
+    retryPendingMatchResults().then((failed) => {
+      if (!failed || disposed) return
+      onlineRetry = () => retryPendingMatchResults()
+      window.addEventListener('online', onlineRetry, { once: true })
+    })
     const summary = recoverInterrupted(userId)
     if (summary) toast(`Your interrupted duel was saved. You kept +${formatNumber(summary.xpGained)} XP.`, 'info')
+    return () => {
+      disposed = true
+      if (onlineRetry) window.removeEventListener('online', onlineRetry)
+    }
   }, [userId, toast])
 
   // Page title and keyboard focus follow navigation.
@@ -91,14 +103,37 @@ function Shell() {
     [navigate],
   )
 
+  const retryResult = useCallback(async (matchId, resultPayload) => {
+    setResultSync({ matchId, status: 'saving' })
+    try {
+      await retryPendingMatchResult(matchId, resultPayload)
+      clearDraft(userId)
+      setResultSync({ matchId, status: 'saved' })
+    } catch (error) {
+      setResultSync({ matchId, status: 'error', pendingSaved: error.pendingSaved, message: error.message || 'The result could not be saved. Please try again.' })
+    }
+  }, [userId])
+
   const finishMatch = useCallback(
     (res) => {
       const summary = recordMatch(userId, res)
+      setResultSync({ matchId: res.matchId, status: 'saving' })
+      submitMatchResult(res)
+        .then(() => {
+          clearDraft(userId)
+          setResultSync({ matchId: res.matchId, status: 'saved' })
+        })
+        .catch((error) => {
+          setResultSync({ matchId: res.matchId, status: 'error', pendingSaved: error.pendingSaved, message: error.message || 'The result could not be saved. Please try again.' })
+          toast(`${error.message || 'The duel result could not be saved.'} You can retry from the results screen.`, 'error')
+          const retryWhenOnline = () => retryResult(res.matchId, res)
+          window.addEventListener('online', retryWhenOnline, { once: true })
+        })
       setMatch(null)
       setOutcome({ summary, res })
       navigate('/result')
     },
-    [navigate, userId],
+    [navigate, retryResult, toast, userId],
   )
 
   const handleLogout = () => {
@@ -144,7 +179,7 @@ function Shell() {
         {path === '/' && <Dashboard user={user} navigate={navigate} />}
         {path === '/play' && <Lobby user={user} query={route.query} onStart={startMatch} />}
         {path === '/match' && <Match key={match.matchId} config={match} onFinish={finishMatch} />}
-        {path === '/result' && <Result outcome={outcome} user={user} navigate={navigate} />}
+        {path === '/result' && <Result outcome={outcome} user={user} navigate={navigate} sync={resultSync?.matchId === outcome.res.matchId ? resultSync : null} onRetry={() => retryResult(outcome.res.matchId, outcome.res)} />}
         {path === '/leaderboard' && <Leaderboard user={user} />}
         {path === '/profile' && <Profile user={user} navigate={navigate} />}
         {path === '/admin' && <AdminPanel />}
