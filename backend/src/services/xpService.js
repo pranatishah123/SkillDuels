@@ -78,6 +78,7 @@ export function calculateMatchProgress(user, matchResult) {
     quick = 0,
     mode = 'live',
     oppName = 'Opponent',
+    matchId,
   } = matchResult;
 
   let result;
@@ -137,6 +138,7 @@ export function calculateMatchProgress(user, matchResult) {
 
   const historyItem = {
     id: `h_${Math.random().toString(36).slice(2, 9)}${Date.now().toString(36).slice(-3)}`,
+    matchId,
     at: Date.now(),
     categoryId,
     oppName,

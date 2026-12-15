@@ -92,6 +92,7 @@ const UserSchema = new mongoose.Schema(
       type: [
         {
           id: String,
+          matchId: String,
           at: Number,
           categoryId: String,
           oppName: String,
@@ -105,6 +106,8 @@ const UserSchema = new mongoose.Schema(
       ],
       default: [],
     },
+    // Permanent idempotency keys prevent a replay from applying XP twice.
+    processedMatches: { type: [String], default: [] },
   },
   {
     timestamps: true,
