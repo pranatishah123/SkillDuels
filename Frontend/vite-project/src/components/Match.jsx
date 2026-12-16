@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { QUESTION_SECONDS, REVEAL_MS } from './data'
-import { clearDraft, saveDraft } from './store'
+import { saveDraft } from './store'
 import { scorePoints } from './utils'
 import { Avatar, ConfirmDialog } from './ui'
 import { Icon } from './Icons'
@@ -130,6 +130,7 @@ export default function Match({ config, onFinish }) {
   useEffect(() => {
     if (finished.current || Object.keys(mine).length === 0) return
     saveDraft(me.id, {
+      matchId: config.matchId,
       categoryId: category.id,
       mode: config.mode,
       oppName: opponent.name,
@@ -139,12 +140,11 @@ export default function Match({ config, onFinish }) {
       total,
       quick: Object.values(mine).filter((r) => r.correct && r.time < 3).length,
     })
-  }, [mine, theirs, me.id, category.id, config.mode, opponent.name, total])
+  }, [mine, theirs, me.id, category.id, config.mode, config.matchId, opponent.name, total])
 
   function finish(extra = {}) {
     if (finished.current) return
     finished.current = true
-    clearDraft(me.id)
     const { mine: m, theirs: t } = latest.current
     const rows = questions.map((qu, i) => ({
       id: qu.id,
@@ -156,6 +156,7 @@ export default function Match({ config, onFinish }) {
     }))
     const answered = Object.values(m).filter((r) => r.choice !== null)
     onFinish({
+      matchId: config.matchId,
       categoryId: category.id,
       categoryName: category.name,
       mode: config.mode,
@@ -167,6 +168,10 @@ export default function Match({ config, onFinish }) {
       avgTime: answered.length ? answered.reduce((n, r) => n + r.time, 0) / answered.length : null,
       quick: Object.values(m).filter((r) => r.correct && r.time < 3).length,
       rows,
+      answers: rows.map((row) => ({ questionId: row.id, choice: row.mine?.choice ?? null, time: row.mine?.time ?? null })),
+      ...(config.mode === 'bot' ? {
+        opponentAnswers: rows.map((row) => ({ questionId: row.id, choice: row.theirs?.choice ?? null, time: row.theirs?.time ?? null })),
+      } : {}),
       ...extra,
     })
   }

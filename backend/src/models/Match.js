@@ -2,8 +2,10 @@ import mongoose from 'mongoose';
 
 const AnswerRecordSchema = new mongoose.Schema(
   {
+    questionId: { type: String, required: true },
     q: Number,
-    choice: Number,
+    choice: { type: Number, default: null },
+    answered: { type: Boolean, default: false },
     correct: Boolean,
     points: Number,
     time: Number,
@@ -18,6 +20,9 @@ const PlayerRecordSchema = new mongoose.Schema(
     avatarColor: String,
     score: { type: Number, default: 0 },
     forfeited: { type: Boolean, default: false },
+    submittedAt: Date,
+    result: { type: String, enum: ['win', 'loss', 'draw'] },
+    xpGained: Number,
     answers: [AnswerRecordSchema],
   },
   { _id: false }

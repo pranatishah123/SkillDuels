@@ -6,7 +6,7 @@ import { formatNumber } from './utils'
 
 const LETTERS = ['A', 'B', 'C', 'D']
 
-export default function Result({ outcome, user, navigate }) {
+export default function Result({ outcome, user, navigate, sync, onRetry }) {
   const { summary, res } = outcome
   const { before, after, breakdown, newBadges, result } = summary
 
@@ -135,6 +135,19 @@ export default function Result({ outcome, user, navigate }) {
             ))}
           </ol>
         </section>
+      )}
+
+      {sync?.status === 'saving' && (
+        <p className="panel-note" role="status">Saving your duel result to the server…</p>
+      )}
+      {sync?.status === 'error' && (
+        <section className="form-alert result-save-alert" role="alert">
+          <span>{sync.message} {sync.pendingSaved ? 'The pending result is still saved in this tab.' : 'The result remains on this screen; Retry will attempt to save it again.'}</span>
+          <button type="button" className="btn btn-primary" onClick={onRetry}>Retry</button>
+        </section>
+      )}
+      {sync?.status === 'saved' && (
+        <p className="panel-note" role="status">Your duel result was saved to the server.</p>
       )}
 
       <div className="result-actions">

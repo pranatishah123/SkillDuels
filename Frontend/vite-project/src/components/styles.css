@@ -1814,6 +1814,12 @@ textarea {
   flex-wrap: wrap;
   gap: 0.9rem;
 }
+.result-save-alert {
+  justify-content: space-between;
+}
+.result-save-alert span {
+  flex: 1;
+}
 
 /* ---------- Leaderboard ---------- */
 

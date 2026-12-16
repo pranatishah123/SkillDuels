@@ -244,26 +244,41 @@ test('Disconnect Persistence (NFR-04): Save draft and recover interrupted duel',
 
 // Phase 3: Match completion, XP/streak calculation, and Leaderboard
 test('Match: Record match completion and calculate streak & XP', async () => {
-  const matchResult = {
-    categoryId: 'technical',
-    myScore: 500,
-    oppScore: 400,
-    correct: 5,
-    total: 6,
-    quick: 3,
-    mode: 'live',
-    oppName: 'Priya Nair',
-  };
+  const opponentRes = await request(app)
+    .post('/api/auth/register')
+    .send({ name: 'Match Opponent', email: 'match.opponent@skillduels.dev', password: 'Opponent@123' });
+  assert.equal(opponentRes.status, 201);
+
+  const created = await request(app)
+    .post('/api/matches/create')
+    .set('Authorization', `Bearer ${playerToken}`)
+    .send({ categoryId: 'technical', mode: 'live', opponent: { id: opponentRes.body.user.id } });
+  assert.equal(created.status, 201);
+  const answers = created.body.questions.map((question) => ({ questionId: question.id, choice: question.answer, time: 0 }));
+  const opponentAnswers = created.body.questions.map((question) => ({ questionId: question.id, choice: (question.answer + 1) % 4, time: 0 }));
+
+  const firstSubmit = await request(app)
+    .post('/api/matches/record')
+    .set('Authorization', `Bearer ${playerToken}`)
+    .send({ matchId: created.body.matchId, answers, myScore: 0, xp: 999999 });
+  assert.equal(firstSubmit.status, 200);
+  assert.equal(firstSubmit.body.pending, true);
+
+  const opponentSubmit = await request(app)
+    .post('/api/matches/record')
+    .set('Authorization', `Bearer ${opponentRes.body.token}`)
+    .send({ matchId: created.body.matchId, answers: opponentAnswers });
+  assert.equal(opponentSubmit.status, 200);
 
   const res = await request(app)
     .post('/api/matches/record')
     .set('Authorization', `Bearer ${playerToken}`)
-    .send(matchResult);
+    .send({ matchId: created.body.matchId, answers, myScore: 0, xp: 999999 });
 
   assert.equal(res.status, 200);
   assert.equal(res.body.result, 'win');
   assert.equal(res.body.breakdown.result, 100); // 100 bonus for win
-  assert.ok(res.body.xpGained >= 600);
+  assert.ok(res.body.xpGained >= answers.length * 150 + 100);
 });
 
 test('Leaderboard: Global leaderboard returns ranked players excluding admins', async () => {
